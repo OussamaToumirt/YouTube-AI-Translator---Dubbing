@@ -136,58 +136,205 @@ async function fetchTranscription(videoId) {
   }
 }
 
-// Translate text using Gemini
-// Translate text using Gemini
-async function translateWithGemini(text, targetLang, apiKey) {
-  // Use the correct model name, likely 'gemini-1.5-flash-latest'
-  // Ensure the URL path is exactly 'models/MODEL_NAME:generateContent'
-  const modelName = 'gemini-flash-latest'; // Updated model name
+// Sleep function for delays
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Translate all segments in one batch request
+async function translateAllSegments(segments, targetLang, apiKey) {
+  // Use the correct model name
+  const modelName = 'gemini-1.5-flash';
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
 
-  try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{
-          parts: [{
-            text: `Translate the following text to ${langNames[targetLang]}. Return ONLY the translation without any explanations or additional text:\n\n${text}`
-          }]
-        }],
-        generationConfig: {
-          temperature: 0.3,
-          maxOutputTokens: 1000
-        }
-      })
-    });
-
-    if (!response.ok) {
-      const errorData = await response.json();
-      console.error('Gemini API error:', errorData);
-      throw new Error(`Translation failed: ${errorData.error?.message || 'Unknown error'}`);
+  // For very large videos, split into chunks to avoid token limits
+  const MAX_SEGMENTS_PER_CHUNK = 40; // Reduced to avoid response truncation
+  
+  if (segments.length <= MAX_SEGMENTS_PER_CHUNK) {
+    // Process small videos in one chunk
+    return await translateChunk(segments, targetLang, url, 0, 1);
+  } else {
+    // Process large videos in chunks
+    const chunks = [];
+    for (let i = 0; i < segments.length; i += MAX_SEGMENTS_PER_CHUNK) {
+      chunks.push(segments.slice(i, i + MAX_SEGMENTS_PER_CHUNK));
     }
 
-    const data = await response.json();
-
-    if (!data.candidates || !data.candidates[0] || !data.candidates[0].content) {
-      throw new Error('Invalid response format from Gemini API');
+    console.log(`Processing ${segments.length} segments in ${chunks.length} chunks`);
+    
+    let allTranslatedSegments = [];
+    for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+      const chunk = chunks[chunkIndex];
+      const translatedChunk = await translateChunk(chunk, targetLang, url, chunkIndex + 1, chunks.length);
+      allTranslatedSegments.push(...translatedChunk);
+      
+      // Small delay between chunks
+      if (chunkIndex < chunks.length - 1) {
+        await sleep(1000);
+      }
     }
-
-    return data.candidates[0].content.parts[0].text.trim();
-  } catch (error) {
-    console.error('Gemini translation error:', error);
-    throw error;
+    return allTranslatedSegments;
   }
 }
 
-// Example usage (ensure langNames is defined)
-// const langNames = { 'es': 'Spanish', 'fr': 'French', 'de': 'German' }; // Example mapping
-// translateWithGemini("Hello, world!", "es", "YOUR_API_KEY")
-//   .then(translation => console.log(translation))
-//   .catch(err => console.error(err));
+// Translate a single chunk of segments
+async function translateChunk(segments, targetLang, url, chunkNum = 1, totalChunks = 1) {
+  // Update status with chunk progress
+  if (totalChunks > 1) {
+    updateStatus(`Translating chunk ${chunkNum}/${totalChunks} (${segments.length} segments)...`, 30 + (chunkNum / totalChunks) * 60);
+  }
+
+  // Create JSON structure for this chunk - use global index for proper mapping
+  const segmentsJson = segments.map((segment, localIndex) => ({
+    id: segments[localIndex].originalIndex || localIndex, // Use original index if available
+    text: segment.text,
+    timestamp: segment.timestamp
+  }));
+
+  const prompt = `Translate the following JSON array of video segments to ${langNames[targetLang]}. 
+Return a JSON array with the exact same structure, keeping the "id" and "timestamp" fields unchanged, but translate only the "text" field.
+Important: Return ONLY the JSON array, no markdown formatting, no explanations.
+
+Input JSON:
+${JSON.stringify(segmentsJson)}
+
+Translated JSON:`;
+
+  const maxRetries = 3;
+  let retryCount = 0;
+
+  while (retryCount < maxRetries) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{
+            parts: [{
+              text: prompt
+            }]
+          }],
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 8000 // Increased for larger responses
+          }
+        })
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json();
+        console.error('Gemini API error:', errorData);
+        
+        // Handle quota exceeded error
+        if (errorData.error?.message?.includes('Quota exceeded')) {
+          const retryAfterMatch = errorData.error.message.match(/Please retry in ([\d.]+)s/);
+          const retryAfter = retryAfterMatch ? parseFloat(retryAfterMatch[1]) * 1000 + 1000 : 15000;
+          
+          if (retryCount < maxRetries - 1) {
+            console.log(`Quota exceeded. Waiting ${retryAfter}ms before retry (attempt ${retryCount + 1}/${maxRetries})`);
+            updateStatus(`Rate limited. Waiting ${Math.ceil(retryAfter / 1000)} seconds...`, null);
+            await sleep(retryAfter);
+            retryCount++;
+            continue;
+          }
+        }
+        
+        throw new Error(`Translation failed: ${errorData.error?.message || 'Unknown error'}`);
+      }
+
+      const data = await response.json();
+
+      if (!data.candidates || !data.candidates[0] || !data.candidates[0].content) {
+        throw new Error('Invalid response format from Gemini API');
+      }
+
+      const responseText = data.candidates[0].content.parts[0].text.trim();
+      
+      // Clean up the response - remove any markdown formatting and extra text
+      let jsonText = responseText;
+      
+      // Remove markdown code blocks
+      if (jsonText.includes('```json')) {
+        jsonText = jsonText.split('```json')[1].split('```')[0].trim();
+      } else if (jsonText.includes('```')) {
+        jsonText = jsonText.split('```')[1].split('```')[0].trim();
+      }
+      
+      // Find the JSON array boundaries more reliably
+      const firstBracket = jsonText.indexOf('[');
+      const lastBracket = jsonText.lastIndexOf(']');
+      
+      if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
+        jsonText = jsonText.substring(firstBracket, lastBracket + 1);
+      }
+      
+      // Remove any remaining non-JSON text
+      jsonText = jsonText.replace(/^[^[]*/, '').replace(/[^\]]*$/, '');
+
+      try {
+        const translatedSegments = JSON.parse(jsonText);
+        
+        // Validate that we got an array
+        if (!Array.isArray(translatedSegments)) {
+          throw new Error('Response is not an array');
+        }
+
+        // Merge with original segment data
+        return segments.map((originalSegment, index) => {
+          const translated = translatedSegments.find(t => t.id === index) || translatedSegments[index];
+          return {
+            ...originalSegment,
+            originalText: originalSegment.text,
+            translatedText: translated?.text || originalSegment.text // Fallback to original
+          };
+        });
+
+      } catch (parseError) {
+        console.error('Failed to parse translation JSON:', parseError);
+        console.error('Raw response:', responseText);
+        console.error('Cleaned JSON:', jsonText);
+        console.error('Raw response:', responseText);
+        
+        if (retryCount < maxRetries - 1) {
+          console.log(`JSON parse failed, retrying... (attempt ${retryCount + 1}/${maxRetries})`);
+          await sleep(2000);
+          retryCount++;
+          continue;
+        }
+        
+        // Final fallback: return original texts
+        return segments.map(segment => ({
+          ...segment,
+          originalText: segment.text,
+          translatedText: segment.text
+        }));
+      }
+      
+    } catch (error) {
+      if (retryCount === maxRetries - 1) {
+        console.error('Translation error after all retries:', error);
+        // Return segments with original text as fallback
+        return segments.map(segment => ({
+          ...segment,
+          originalText: segment.text,
+          translatedText: segment.text
+        }));
+      }
+      
+      // For network errors, wait and retry
+      if (error.name === 'TypeError' || error.message.includes('fetch')) {
+        console.log(`Network error, retrying in 2 seconds (attempt ${retryCount + 1}/${maxRetries})`);
+        await sleep(2000);
+        retryCount++;
+        continue;
+      }
+      
+      throw error;
+    }
+  }
+}
+
 // Generate speech using Web Speech API (fallback)
-
-
 function generateSpeech(text, lang) {
   return new Promise((resolve, reject) => {
     if (!('speechSynthesis' in window)) {
@@ -222,6 +369,9 @@ function updateStatus(message, progress = null) {
 }
 
 // Show subtitle
+// Show subtitle with dynamic timing
+let subtitleTimeout = null;
+
 function showSubtitle(text) {
   const overlay = document.getElementById('yt-translator-overlay');
   if (!overlay) return;
@@ -230,9 +380,16 @@ function showSubtitle(text) {
   subtitleEl.textContent = text;
   subtitleEl.style.display = 'block';
   
-  setTimeout(() => {
+  // Clear any existing timeout
+  if (subtitleTimeout) {
+    clearTimeout(subtitleTimeout);
+  }
+  
+  // Hide subtitle after reading time (minimum 3 seconds, maximum 8 seconds)
+  const readingTime = Math.max(3000, Math.min(text.length * 50, 8000));
+  subtitleTimeout = setTimeout(() => {
     subtitleEl.style.display = 'none';
-  }, 5000);
+  }, readingTime);
 }
 
 // Main translation process
@@ -265,32 +422,16 @@ async function startTranslation(apiKey, targetLang) {
       throw new Error('No transcription available for this video');
     }
     
-    updateStatus(`Translating ${segments.length} segments...`, 20);
+    updateStatus(`Translating ${segments.length} segments using smart batch processing...`, 30);
     
-    // Translate in batches
-    const batchSize = 5;
-    for (let i = 0; i < segments.length; i += batchSize) {
-      const batch = segments.slice(i, i + batchSize);
-      const progress = 20 + (i / segments.length) * 70;
-      
-      updateStatus(`Translating segments ${i + 1}-${Math.min(i + batchSize, segments.length)}...`, progress);
-      
-      const translations = await Promise.all(
-        batch.map(async (segment) => {
-          const translated = await translateWithGemini(segment.text, targetLang, apiKey);
-          return {
-            ...segment,
-            originalText: segment.text,
-            translatedText: translated
-          };
-        })
-      );
-      
-      translatedSegments.push(...translations);
-      
-      // Small delay to avoid rate limiting
-      await new Promise(resolve => setTimeout(resolve, 500));
-    }
+    // Add original indices to segments for proper mapping in chunks
+    const segmentsWithIndices = segments.map((segment, index) => ({
+      ...segment,
+      originalIndex: index
+    }));
+    
+    // Use the new smart batch translation method
+    translatedSegments = await translateAllSegments(segmentsWithIndices, targetLang, apiKey);
     
     updateStatus(`✓ Translation complete! ${translatedSegments.length} segments ready`, 100);
     
@@ -310,26 +451,35 @@ async function startTranslation(apiKey, targetLang) {
 // Sync subtitles with video
 function syncSubtitles() {
   const video = document.querySelector('video');
-  if (!video) return;
+  if (!video) {
+    console.warn('Video element not found, retrying in 2 seconds...');
+    setTimeout(syncSubtitles, 2000);
+    return;
+  }
   
   let lastSegmentIndex = -1;
   
   const checkSubtitle = () => {
-    const currentTime = video.currentTime;
-    
-    for (let i = 0; i < translatedSegments.length; i++) {
-      const segment = translatedSegments[i];
-      if (currentTime >= segment.start && currentTime <= segment.end) {
-        if (i !== lastSegmentIndex) {
-          showSubtitle(segment.translatedText);
-          lastSegmentIndex = i;
+    try {
+      const currentTime = video.currentTime;
+      
+      for (let i = 0; i < translatedSegments.length; i++) {
+        const segment = translatedSegments[i];
+        if (currentTime >= segment.start && currentTime <= segment.end) {
+          if (i !== lastSegmentIndex) {
+            showSubtitle(segment.translatedText);
+            lastSegmentIndex = i;
+          }
+          break;
         }
-        break;
       }
+    } catch (error) {
+      console.error('Error in subtitle sync:', error);
     }
   };
   
   video.addEventListener('timeupdate', checkSubtitle);
+  console.log('Subtitle synchronization started');
 }
 
 // Toggle dubbing (placeholder for advanced audio synthesis)
