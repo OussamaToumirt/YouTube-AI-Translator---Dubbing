@@ -18,8 +18,8 @@
 ## 👨‍💻 Author
 
 **Oussama Toumirt**
-- GitHub: [@oussamatoumirt](https://github.com/oussamatoumirt) *(update with your actual GitHub)*
-- Email: contact@example.com *(update with your email)*
+- GitHub: [@oussamatoumirt](https://github.com/oussamatoumirt) 
+- Email: toumirttv@gmail.com 
 
 ---
 
@@ -57,7 +57,7 @@ YouTube AI Translator & Dubber is a powerful Chrome extension that breaks langua
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/yourusername/youtube-ai-translator.git
+   git clone https://github.com/OussamaToumirt/YouTube-AI-Translator---Dubbing.git
    cd youtube-ai-translator
    ```
 
@@ -87,7 +87,7 @@ YouTube AI Translator & Dubber is a powerful Chrome extension that breaks langua
 ### For Developers
 
 ```bash
-git clone https://github.com/yourusername/youtube-ai-translator.git
+git clone https://github.com/OussamaToumirt/YouTube-AI-Translator---Dubbing.git
 cd youtube-ai-translator
 # No build process needed - pure vanilla JS!
 ```
